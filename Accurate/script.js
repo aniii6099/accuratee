@@ -1,8 +1,10 @@
 document.addEventListener('DOMContentLoaded', () => { 
 
-    // This URL now points to YOUR local backend proxy, which is running from app.py 
-
-    const BACKEND_PROXY_URL = '/api/agent'; 
+    // Backend URLs for different services
+    const BACKEND_PROXY_URL = '/api/agent';
+    const RAG_QUERY_URL = '/api/rag-query';
+    const TABLE_DATA_URL = '/api/table';
+    const TABLES_URL = '/api/tables'; 
 
  
 
@@ -76,33 +78,71 @@ document.addEventListener('DOMContentLoaded', () => {
 
  
 
-    // --- 1. Load the Dataset --- 
-
-    Papa.parse('data/mock_data.csv', { 
-
-        download: true, 
-
-        header: true, 
-
-        complete: (results) => { 
-
-            if (results.errors.length > 0) { 
-
-                console.error('Error loading CSV:', results.errors); 
-
-                contentArea.innerHTML = '<p style="color:orange;">Error loading data. Please check if mock_data.csv exists in the data folder.</p>'; 
-
-            } else { 
-
-                fullDataset = results.data.filter(row => row.Candidate_Name); 
-
-                displayTable(fullDataset.slice(0, 50), 'All Orders (First 50)'); 
-
-            } 
-
-        } 
-
-    }); 
+    // --- 1. Load Available Tables and Initialize --- 
+    let availableTables = [];
+    
+    async function loadAvailableTables() {
+        try {
+            const response = await fetch(TABLES_URL);
+            const data = await response.json();
+            availableTables = data.tables;
+            console.log('Available tables:', availableTables);
+            
+            // Load default table data (order_request)
+            if (availableTables.includes('order_request')) {
+                await loadTableData('order_request');
+            }
+        } catch (error) {
+            console.error('Error loading tables:', error);
+            contentArea.innerHTML = '<p style="color:orange;">Error connecting to database. Please check if the server is running.</p>';
+        }
+    }
+    
+    async function loadTableData(tableName) {
+        try {
+            const response = await fetch(`${TABLE_DATA_URL}/${tableName}`);
+            const data = await response.json();
+            
+            if (data.error) {
+                throw new Error(data.error);
+            }
+            
+            fullDataset = data.data;
+            displayTable(fullDataset.slice(0, 50), `${tableName} (First 50)`);
+        } catch (error) {
+            console.error('Error loading table data:', error);
+            contentArea.innerHTML = `<p style="color:orange;">Error loading ${tableName} data: ${error.message}</p>`;
+        }
+    }
+    
+    // Initialize the application
+    loadAvailableTables();
+    
+    // Real-time update mechanism
+    let currentChartQuery = null;
+    let autoRefreshInterval = null;
+    
+    function startAutoRefresh(query) {
+        currentChartQuery = query;
+        if (autoRefreshInterval) {
+            clearInterval(autoRefreshInterval);
+        }
+        
+        // Refresh every 30 seconds for real-time updates
+        autoRefreshInterval = setInterval(() => {
+            if (currentChartQuery) {
+                handleSearchQuery(currentChartQuery);
+            }
+        }, 30000); // 30 seconds
+    }
+    
+    function stopAutoRefresh() {
+        if (autoRefreshInterval) {
+            clearInterval(autoRefreshInterval);
+            autoRefreshInterval = null;
+        }
+        currentChartQuery = null;
+    } 
 
  
 
@@ -394,7 +434,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
  
 
-    // --- 3. The AI Agent Brain (Calls the Backend) --- 
+    // --- 3. The RAG Query Handler --- 
 
     searchBar.addEventListener('keypress', (e) => { 
 
@@ -410,79 +450,29 @@ document.addEventListener('DOMContentLoaded', () => {
 
  
 
-        // Define the "tools" or functions our AI agent can use 
-
-        const tools = [{ 
-
-            functionDeclarations: [ 
-
-                { 
-
-                    name: 'showTable', 
-
-                    description: "Displays a table of orders. Can be filtered by status like 'PENDING', 'COMPLETED', or 'IN ADJUDICATION'.", 
-
-                    parameters: { type: 'OBJECT', properties: { statusFilter: { type: 'STRING' } } } 
-
-                }, 
-
-                { 
-
-                    name: 'createGraph', 
-
-                    description: "Creates a bar chart of data, grouped by a field like 'Package' or 'Order_Status'.", 
-
-                    parameters: { type: 'OBJECT', properties: { groupByField: { type: 'STRING' } }, required: ['groupByField'] } 
-
-                }, 
-
-                { 
-
-                    name: 'showPassFailRate', 
-
-                    description: 'Displays a donut chart showing the pass/fail rate based on the Final_Result column.', 
-
-                    parameters: {} 
-
-                }, 
-
-                { 
-
-                    name: 'calculateAverageTAT', 
-
-                    description: 'Calculates and displays the average Turnaround Time (TAT) for all completed orders.', 
-
-                    parameters: {} 
-
-                } 
-
-            ] 
-
-        }]; 
-
- 
-
-        // Call YOUR BACKEND PROXY instead of the Google API directly 
-
         try { 
 
-            const response = await fetch(BACKEND_PROXY_URL, { 
+            // Call the RAG endpoint for natural language queries
+
+            const response = await fetch(RAG_QUERY_URL, { 
 
                 method: 'POST', 
 
                 headers: { 'Content-Type': 'application/json' }, 
 
-                body: JSON.stringify({ 
-
-                    contents: [{ parts: [{ text: query }] }], 
-
-                    tools: tools 
-
-                }) 
+                body: JSON.stringify({ query: query }) 
 
             }); 
 
-            if (!response.ok) throw new Error(`Backend error! status: ${response.status}`); 
+            
+
+            if (!response.ok) { 
+
+                throw new Error(`RAG query failed! status: ${response.status}`); 
+
+            } 
+
+            
 
             const result = await response.json(); 
 
@@ -490,68 +480,264 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (result.error) { 
 
-                 throw new Error(`Backend returned an error: ${result.error}`); 
+                contentArea.innerHTML = `<p style="color:orange;">${result.error}</p>`;
+
+                if (result.suggested_tables) {
+
+                    contentArea.innerHTML += `<p>Available tables: ${result.suggested_tables.join(', ')}</p>`;
+
+                }
+
+                return;
 
             } 
 
  
 
-            const functionCall = result.candidates[0].content.parts[0].functionCall; 
+            // Handle different types of RAG responses
 
- 
+            handleRAGResponse(result, query);
+            
+            // Start auto-refresh for chart queries
+            if (result.type === 'chart') {
+                startAutoRefresh(query);
+            } else {
+                stopAutoRefresh();
+            }
 
-            // Execute the function the AI chose 
-
-            if (functionCall) { 
-
-                const { name, args } = functionCall; 
-
-                switch (name) { 
-
-                    case 'showTable': 
-
-                        showTable(args.statusFilter || 'All'); 
-
-                        break; 
-
-                    case 'createGraph': 
-
-                        createGraph(args.groupByField); 
-
-                        break; 
-
-                    case 'showPassFailRate': 
-
-                        showPassFailRate(); 
-
-                        break; 
-
-                    case 'calculateAverageTAT': 
-
-                        calculateAverageTAT(); 
-
-                        break; 
-
-                    default: 
-
-                        contentArea.innerHTML = `<p>AI suggested an unknown function: ${name}</p>`; 
-
-                } 
-
-            } else { 
-
-                contentArea.innerHTML = `<p>Sorry, I couldn't determine a specific action for that query. Please try again.</p>`; 
-
-            } 
+             
 
         } catch (error) { 
 
-            console.error('Error with AI Agent:', error); 
+            console.error('Error with RAG Query:', error); 
 
-            contentArea.innerHTML = `<p style="color:orange;">There was an error communicating with the backend. Is the Python server running? Check the console for details.</p>`; 
+            contentArea.innerHTML = `<p style="color:orange;">There was an error communicating with the RAG backend. Is the Python server running? Check the console for details.</p>`; 
 
         } 
 
+    }
+    
+    function handleRAGResponse(result, originalQuery) {
+        const { type, message, data, columns, value, chart_type } = result;
+        
+        switch (type) {
+            case 'count':
+                displayCountResult(value, message);
+                break;
+                
+            case 'unique':
+                displayUniqueValues(result.column, result.values, message);
+                break;
+                
+            case 'chart':
+                displayChart(result);
+                break;
+                
+            case 'distribution':
+                if (chart_type === 'histogram') {
+                    displayHistogram(result.column, data, message);
+                } else {
+                    displayBarChart(result.column, data, message);
+                }
+                break;
+                
+            case 'time_filter':
+                displayTimeFilterResult(result.count, message);
+                break;
+                
+            case 'sample':
+            default:
+                displayTable(data, message);
+                break;
+        }
+    }
+    
+    function displayCountResult(count, message) {
+        contentArea.innerHTML = `
+            <div class="count-result">
+                <h2><i class="fas fa-chart-bar"></i> Query Result</h2>
+                <div class="count-display">
+                    <span class="count-number">${count.toLocaleString()}</span>
+                    <p class="count-message">${message}</p>
+                </div>
+            </div>
+        `;
+    }
+    
+    function displayUniqueValues(column, values, message) {
+        contentArea.innerHTML = `
+            <div class="unique-result">
+                <h2><i class="fas fa-list"></i> Unique Values</h2>
+                <p class="result-message">${message}</p>
+                <div class="unique-values">
+                    ${values.map(value => `<span class="unique-value">${value}</span>`).join('')}
+                </div>
+            </div>
+        `;
+    }
+    
+    function displayTimeFilterResult(count, message) {
+        contentArea.innerHTML = `
+            <div class="time-filter-result">
+                <h2><i class="fas fa-clock"></i> Time Filter Result</h2>
+                <div class="count-display">
+                    <span class="count-number">${count.toLocaleString()}</span>
+                    <p class="count-message">${message}</p>
+                </div>
+            </div>
+        `;
+    }
+    
+    function displayChart(chartData) {
+        const { chart_type, title, labels, data, column, table, total_records } = chartData;
+        
+        contentArea.innerHTML = `
+            <div class="chart-container">
+                <div class="chart-header">
+                    <h2><i class="fas fa-chart-${chart_type === 'line' ? 'line' : chart_type === 'pie' ? 'pie' : 'bar'}"></i> ${title}</h2>
+                    <div class="chart-controls">
+                        <button id="refresh-chart" class="refresh-btn" title="Refresh Chart">
+                            <i class="fas fa-sync-alt"></i>
+                        </button>
+                        <button id="auto-refresh" class="auto-refresh-btn" title="Auto Refresh (30s)">
+                            <i class="fas fa-clock"></i>
+                        </button>
+                    </div>
+                </div>
+                <p class="chart-info">Table: ${table} | Column: ${column} | Records: ${total_records}</p>
+                <div class="chart-wrapper">
+                    <canvas></canvas>
+                </div>
+                <p class="last-updated">Last updated: ${new Date().toLocaleTimeString()}</p>
+            </div>
+        `;
+        
+        // Get the canvas from the wrapper
+        const canvas = contentArea.querySelector('.chart-wrapper canvas');
+        
+        // Add event listeners for refresh controls
+        const refreshBtn = document.getElementById('refresh-chart');
+        const autoRefreshBtn = document.getElementById('auto-refresh');
+        
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', () => {
+                if (currentChartQuery) {
+                    handleSearchQuery(currentChartQuery);
+                }
+            });
+        }
+        
+        if (autoRefreshBtn) {
+            autoRefreshBtn.addEventListener('click', () => {
+                if (autoRefreshInterval) {
+                    stopAutoRefresh();
+                    autoRefreshBtn.innerHTML = '<i class="fas fa-clock"></i>';
+                    autoRefreshBtn.title = 'Start Auto Refresh (30s)';
+                } else {
+                    startAutoRefresh(currentChartQuery);
+                    autoRefreshBtn.innerHTML = '<i class="fas fa-pause"></i>';
+                    autoRefreshBtn.title = 'Stop Auto Refresh';
+                }
+            });
+        }
+        
+        let chartConfig = {
+            type: chart_type,
+            data: {
+                labels: labels,
+                datasets: [{
+                    label: column,
+                    data: data,
+                    backgroundColor: chart_type === 'line' ? 'rgba(0, 169, 255, 0.1)' : 
+                                   chart_type === 'pie' ? [
+                                       'rgba(0, 169, 255, 0.8)',
+                                       'rgba(228, 0, 124, 0.8)',
+                                       'rgba(32, 201, 151, 0.8)',
+                                       'rgba(255, 193, 7, 0.8)',
+                                       'rgba(108, 117, 125, 0.8)'
+                                   ] : 'rgba(0, 169, 255, 0.6)',
+                    borderColor: chart_type === 'line' ? 'rgba(0, 169, 255, 1)' : 'rgba(0, 169, 255, 1)',
+                    borderWidth: chart_type === 'line' ? 3 : 1,
+                    fill: chart_type === 'line' ? true : false,
+                    tension: chart_type === 'line' ? 0.4 : 0
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                aspectRatio: 2,
+                layout: {
+                    padding: {
+                        top: 10,
+                        bottom: 10,
+                        left: 10,
+                        right: 10
+                    }
+                },
+                scales: chart_type !== 'pie' ? {
+                    y: { 
+                        ticks: { color: '#E2E8F0', maxTicksLimit: 8 }, 
+                        grid: { color: 'rgba(226, 232, 240, 0.2)' } 
+                    },
+                    x: { 
+                        ticks: { color: '#E2E8F0', maxTicksLimit: 10 }, 
+                        grid: { color: 'transparent' } 
+                    }
+                } : {},
+                plugins: { 
+                    legend: { 
+                        labels: { color: '#E2E8F0' },
+                        position: chart_type === 'pie' ? 'bottom' : 'top'
+                    },
+                    tooltip: {
+                        backgroundColor: 'rgba(0, 0, 0, 0.8)',
+                        titleColor: '#E2E8F0',
+                        bodyColor: '#E2E8F0'
+                    }
+                }
+            }
+        };
+        
+        new Chart(canvas, chartConfig);
+    }
+
+    function displayHistogram(column, data, message) {
+        const canvas = document.createElement('canvas');
+        contentArea.innerHTML = `<h2><i class="fas fa-chart-area"></i> ${message}</h2>`;
+        contentArea.appendChild(canvas);
+        
+        const labels = Object.keys(data);
+        const values = Object.values(data);
+        
+        new Chart(canvas, {
+            type: 'bar',
+            data: {
+                labels: labels,
+                datasets: [{
+                    label: `Distribution of ${column}`,
+                    data: values,
+                    backgroundColor: 'rgba(0, 169, 255, 0.6)',
+                    borderColor: 'rgba(0, 169, 255, 1)',
+                    borderWidth: 1
+                }]
+            },
+            options: {
+                responsive: true,
+                scales: {
+                    y: { 
+                        ticks: { color: '#E2E8F0' }, 
+                        grid: { color: 'rgba(226, 232, 240, 0.2)' } 
+                    },
+                    x: { 
+                        ticks: { color: '#E2E8F0' }, 
+                        grid: { color: 'transparent' } 
+                    }
+                },
+                plugins: { 
+                    legend: { labels: { color: '#E2E8F0' } } 
+                }
+            }
+        });
     } 
 
  
@@ -838,13 +1024,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Handle table button clicks
     tableButtons.forEach(button => {
-        button.addEventListener('click', () => {
+        button.addEventListener('click', async () => {
             const tableName = button.dataset.table;
             console.log(`Clicked on table: ${tableName}`);
             
-            // You can add specific functionality for each table here
-            // For now, we'll just show an alert and return to main page
-            alert(`You clicked on: ${tableName}\n\nThis would typically show data for the ${tableName} table.`);
+            // Map display names to actual table names
+            const tableMapping = {
+                'Search_status': 'search_status',
+                'Search Table': 'search_status', 
+                'Search_Type Table': 'search_type',
+                'Subject Table': 'subject',
+                'Company Table': 'company',
+                'Package Table': 'package',
+                'Order_Request Table': 'order_request'
+            };
+            
+            const actualTableName = tableMapping[tableName] || tableName.toLowerCase().replace(' table', '');
+            
+            if (availableTables.includes(actualTableName)) {
+                await loadTableData(actualTableName);
+            } else {
+                contentArea.innerHTML = `<p style="color:orange;">Table ${actualTableName} not found. Available tables: ${availableTables.join(', ')}</p>`;
+            }
             
             // Return to main page after clicking
             dashboardPage.classList.add('hidden');
